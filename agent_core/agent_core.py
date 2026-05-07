@@ -11,12 +11,13 @@ LLM Agent 实现。
 - 如果你暂时不想接真模型，可以先把 llm_infer_action() 改成规则版返回假数据
 """
 
-from __future__ import annotations
+# 不使用 from __future__ import annotations：LangGraph 等对 TypedDict 做 get_type_hints 时，
+# 若注解为字符串延迟求值，eval 环境往往不含 typing/Any，会报 name 'typing' / 'Any' is not defined。
 
 import json
 import os
 from enum import Enum
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
 from pydantic import BaseModel, Field
 from langgraph.graph import StateGraph, END
@@ -61,9 +62,9 @@ class ActionOutput(BaseModel):
     clarify_question: Optional[str] = None
 
     tool_name: Optional[str] = None
-    arguments: Dict[str, Any] = Field(default_factory=dict)
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
-    missing_slots: List[str] = Field(default_factory=list)
+    missing_slots: list[str] = Field(default_factory=list)
     retrieve_query: Optional[str] = None
 
 
@@ -79,7 +80,7 @@ class ToolErrorCode(str, Enum):
     AMBIGUOUS_ENTITY = "AMBIGUOUS_ENTITY"
 
 
-def ok_observation(tool_name: str, result: Any) -> Dict[str, Any]:
+def ok_observation(tool_name: str, result: Any) -> dict[str, Any]:
     """工具成功时统一返回格式。"""
     return {
         "ok": True,
@@ -90,7 +91,7 @@ def ok_observation(tool_name: str, result: Any) -> Dict[str, Any]:
     }
 
 
-def err_observation(tool_name: str, error_code: str, error_message: str) -> Dict[str, Any]:
+def err_observation(tool_name: str, error_code: str, error_message: str) -> dict[str, Any]:
     """工具失败时统一返回格式。"""
     return {
         "ok": False,
@@ -117,10 +118,10 @@ class BaseTool:
 
     name: str = ""
     description: str = ""
-    input_schema: Dict[str, Any] = {}
-    examples: List[Dict[str, Any]] = []
+    input_schema: dict[str, Any] = {}
+    examples: list[dict[str, Any]] = []
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
 
@@ -140,7 +141,7 @@ class WeatherTool(BaseTool):
         {"city": "北京", "date": "今天"},
     ]
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         city = arguments.get("city")
         date = arguments.get("date")
 
@@ -172,7 +173,7 @@ class NavigationTool(BaseTool):
     }
     examples = [{"destination": "天安门广场", "mode": "驾车"}]
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         dest = arguments.get("destination")
         if not dest:
             return err_observation(self.name, ToolErrorCode.MISSING_SLOT, "缺少 destination")
@@ -196,7 +197,7 @@ class AlarmTool(BaseTool):
     }
     examples = [{"time": "明天早上7点", "label": "起床"}]
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         t = arguments.get("time")
         if not t:
             return err_observation(self.name, ToolErrorCode.MISSING_SLOT, "缺少 time")
@@ -217,7 +218,7 @@ class SendMessageTool(BaseTool):
     }
     examples = [{"contact": "张三", "content": "我晚点到"}]
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         contact = arguments.get("contact")
         content = arguments.get("content")
         if not contact:
@@ -245,7 +246,7 @@ class ReminderTool(BaseTool):
         {"content": "带伞", "time": "明天下午出门前"},
     ]
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         content = arguments.get("content")
         time = arguments.get("time")
 
@@ -317,7 +318,7 @@ class KBSearchTool(BaseTool):
             embedding_function=self.embedding_model
         )
 
-    def run(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, arguments: dict[str, Any]) -> dict[str, Any]:
         query = arguments.get("query")
         if not query:
             return err_observation(self.name, ToolErrorCode.MISSING_SLOT, "缺少 query")
@@ -331,7 +332,7 @@ class KBSearchTool(BaseTool):
             return err_observation(self.name, ToolErrorCode.API_TIMEOUT, f"检索失败: {str(e)}")
 
 
-TOOLS: Dict[str, BaseTool] = {
+TOOLS: dict[str, BaseTool] = {
     "weather_tool": WeatherTool(),
     "navigation_tool": NavigationTool(),
     "alarm_tool": AlarmTool(),
@@ -352,21 +353,21 @@ class AgentState(TypedDict, total=False):
 
     # 记忆 / 历史
     history_summary: str
-    recent_messages: List[Dict[str, str]]
+    recent_messages: list[dict[str, str]]
 
     # 槽位
-    known_slots: Dict[str, Any]
-    missing_slots: List[str]
+    known_slots: dict[str, Any]
+    missing_slots: list[str]
 
     # 当前 action
-    current_action: Dict[str, Any]
+    current_action: dict[str, Any]
 
     # observation
-    last_observation: Dict[str, Any]
-    observations: List[Dict[str, Any]]
+    last_observation: dict[str, Any]
+    observations: list[dict[str, Any]]
 
     # 检索结果
-    retrieved_docs: List[str]
+    retrieved_docs: list[str]
     force_retrieve: bool   # 新增：是否强制第一步使用检索
     pending_answer_from_retrieval: bool   # 标记检索后应立即回答
 
@@ -379,8 +380,8 @@ class AgentState(TypedDict, total=False):
     is_finished: bool
 
     # 错误恢复
-    error_info: Dict[str, Any]
-    recovery_history: List[Dict[str, Any]]
+    error_info: dict[str, Any]
+    recovery_history: list[dict[str, Any]]
 
 
 # ============================================================
@@ -400,7 +401,7 @@ class SimpleLLMClient:
         )
         self.model_name = os.environ.get("VLLM_MODEL_NAME", "Qwen3-4B")
 
-    def generate_json(self, prompt: str) -> Dict[str, Any]:
+    def generate_json(self, prompt: str) -> dict[str, Any]:
         """
         调用 vLLM 服务，强制返回 JSON 格式的动作决策。
         """
@@ -479,7 +480,7 @@ class BertGatingClient:
     def __init__(self, base_url: str = "http://localhost:8001"):
         self.base_url = base_url
 
-    def predict(self, text: str) -> Dict[str, Any]:
+    def predict(self, text: str) -> dict[str, Any]:
         """
         调用 /predict 接口，返回分类结果及置信度。
         """
@@ -664,13 +665,13 @@ def llm_infer_action(state: AgentState) -> ActionOutput:
 # 7. 一些小工具函数
 # ============================================================
 
-def append_observation(state: AgentState, obs: Dict[str, Any]) -> List[Dict[str, Any]]:
+def append_observation(state: AgentState, obs: dict[str, Any]) -> list[dict[str, Any]]:
     history = list(state.get("observations", []))
     history.append(obs)
     return history
 
 
-def append_recovery(state: AgentState, item: Dict[str, Any]) -> List[Dict[str, Any]]:
+def append_recovery(state: AgentState, item: dict[str, Any]) -> list[dict[str, Any]]:
     history = list(state.get("recovery_history", []))
     history.append(item)
     return history
@@ -1001,9 +1002,9 @@ def _pre_retrieval_force_kb(user_input: str, label: str, confidence: float) -> b
 def _base_agent_state(
     user_query: str,
     force_retrieve: bool,
-    recent_messages: Optional[List[Dict[str, str]]] = None,
+    recent_messages: Optional[list[dict[str, str]]] = None,
     history_summary: Optional[str] = None,
-    known_slots: Optional[Dict[str, Any]] = None,
+    known_slots: Optional[dict[str, Any]] = None,
 ) -> AgentState:
     return {
         "user_query": user_query,
@@ -1045,10 +1046,10 @@ def _is_trivial_greeting(text: str) -> bool:
 
 def run_agent_turn(
     user_input: str,
-    recent_messages: Optional[List[Dict[str, str]]] = None,
+    recent_messages: Optional[list[dict[str, str]]] = None,
     history_summary: Optional[str] = None,
-    known_slots: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    known_slots: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     """
     完整一问一答：BERT 门控 +（可选）向量预检 + shortcut 或 LangGraph Agent。
     返回 dict：success、final_answer、gating、path；成功时含 recent_messages / history_summary 供多轮写入。

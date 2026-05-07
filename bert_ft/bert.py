@@ -1,20 +1,31 @@
 import os
+
+# 必须在 import torch / numpy 之前设置：空串或非整数会导致 libgomp 报错
+_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
+if not _omp or not _omp.isdigit() or int(_omp) < 1:
+    os.environ["OMP_NUM_THREADS"] = str(max(1, (os.cpu_count() or 4) // 2))
+
 from pathlib import Path
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 import torch
-from transformers import BertTokenizer, BertForSequenceClassification
+from transformers import AutoTokenizer, BertForSequenceClassification
 
 # ---------- 路径：无论从哪启动都指向仓库根目录 ----------
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-MODEL_PATH = os.environ.get(
-    "BERT_MODEL_DIR",
-    str(_REPO_ROOT / "model/saved/bert-base-chinese"),
-)
+_MODEL_DEFAULT = _REPO_ROOT / "model/saved/bert-base-chinese"
+MODEL_PATH = os.environ.get("BERT_MODEL_DIR", str(_MODEL_DEFAULT)).strip() or str(_MODEL_DEFAULT)
+if not Path(MODEL_PATH).is_dir():
+    raise FileNotFoundError(
+        f"BERT 模型目录不存在: {MODEL_PATH} ，请设置环境变量 BERT_MODEL_DIR 指向含 "
+        "config.json、tokenizer.json、model.safetensors / pytorch_model.bin 的目录。"
+    )
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-tokenizer = BertTokenizer.from_pretrained(MODEL_PATH)
+# 微调导出常为 tokenizer.json（Fast）；BertTokenizer 只认 vocab.txt，会报 vocab_file None
+tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
 model = BertForSequenceClassification.from_pretrained(MODEL_PATH).to(device)
 model.eval()
 

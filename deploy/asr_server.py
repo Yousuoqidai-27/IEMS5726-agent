@@ -8,8 +8,9 @@ Fun-ASR-Nano 本地 HTTP 服务（与 streamlit 里 ASR URL 形状兼容）。
 （import model 命中了错误的同名模块）。本服务在加载 AutoModel 前会修正 sys.path
 并显式加载权重目录下的 model.py；ctc/tools 从 funasr 内置 fun_asr_nano 包解析。
 
-显存：与 vLLM 同卡时易 CUDA OOM。可设置环境变量 FUNASR_DEVICE=cpu 让 ASR 仅用 CPU；
-未设置时默认先尝试 cuda:0，加载或推理 OOM 时会自动回退到 CPU。
+显存：与 vLLM 同卡时易 CUDA OOM。默认**不会**自动改为 CPU（避免违背「全程 GPU」预期）。
+若你接受 OOM 时改用 CPU，可显式设置 FUNASR_OOM_FALLBACK_CPU=1。
+主动只用 CPU 跑 ASR：FUNASR_DEVICE=cpu。
 """
 from __future__ import annotations
 
@@ -71,12 +72,32 @@ def _is_cuda_oom(exc: BaseException) -> bool:
 
 def _empty_cuda_cache() -> None:
     try:
+        import gc
+
         import torch
 
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            torch.cuda.synchronize()
     except Exception:
         pass
+
+
+def _oom_fallback_to_cpu_enabled() -> bool:
+    v = os.environ.get("FUNASR_OOM_FALLBACK_CPU", "").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
+def _oom_gpu_hints() -> str:
+    return (
+        "CUDA 显存不足（OOM），且未启用 CPU 回退。"
+        " 可行方案：① 调低 vLLM 的 --gpu-memory-utilization 或 --max-model-len；"
+        "② 多 GPU 时用 CUDA_VISIBLE_DEVICES 让 ASR 与 vLLM 各占不同卡；"
+        "③ 先起 ASR 再起 vLLM，或推理时暂时降低并发；"
+        "④ 若接受 CPU 跑 ASR：export FUNASR_DEVICE=cpu；"
+        "⑤ 仍要 GPU 但允许 OOM 时降级：export FUNASR_OOM_FALLBACK_CPU=1"
+    )
 
 
 def _load_impl(device: str) -> None:
@@ -95,8 +116,9 @@ def _load_impl(device: str) -> None:
 
 def _load():
     """
-    加载模型。默认尝试 FUNASR_DEVICE（未设则 cuda:0）；若与 vLLM 等共卡导致 CUDA OOM，
-    会自动清空缓存并回退到 CPU（也可直接设置 FUNASR_DEVICE=cpu 避免占显存）。
+    加载模型。设备由 FUNASR_DEVICE 指定（未设则 cuda:0）。
+    GPU OOM 时：默认同设备重试一次（empty_cache）；仍失败则抛出带说明的异常；
+    仅当 FUNASR_OOM_FALLBACK_CPU=1 时才会改在 CPU 上加载。
     """
     global _model
     if _model is not None:
@@ -107,22 +129,30 @@ def _load():
         _load_impl(preferred)
     except Exception as e:
         if _is_cuda_oom(e) and preferred.startswith("cuda"):
-            logger.warning(
-                "Fun-ASR: GPU 显存不足 (OOM)，将改在 CPU 上加载。"
-                " 若希望始终不占 GPU，请设置环境变量 FUNASR_DEVICE=cpu"
-            )
             _empty_cuda_cache()
-            _model = None
-            _load_impl("cpu")
+            if _oom_fallback_to_cpu_enabled():
+                logger.warning("Fun-ASR: GPU OOM，按 FUNASR_OOM_FALLBACK_CPU 在 CPU 上加载")
+                _model = None
+                try:
+                    _load_impl("cpu")
+                except Exception as e2:
+                    raise RuntimeError(f"{e2}\n{_oom_gpu_hints()}") from e2
+            else:
+                try:
+                    _load_impl(preferred)
+                except Exception as e2:
+                    if _is_cuda_oom(e2):
+                        raise RuntimeError(f"{e2}\n{_oom_gpu_hints()}") from e2
+                    raise
         else:
             raise
     return _model
 
 
 def _reload_on_cpu_after_oom() -> None:
-    """推理阶段异步 OOM 等：卸掉 GPU 模型并在 CPU 上重建。"""
+    """仅当 FUNASR_OOM_FALLBACK_CPU=1：推理 OOM 后卸掉模型并在 CPU 上重建。"""
     global _model, _load_device_used
-    logger.warning("Fun-ASR: 推理 OOM，正在卸载 GPU 模型并迁移到 CPU…")
+    logger.warning("Fun-ASR: 推理 OOM，按 FUNASR_OOM_FALLBACK_CPU 迁移到 CPU…")
     _model = None
     _load_device_used = None
     _empty_cuda_cache()
@@ -138,6 +168,7 @@ def health():
             "ok": True,
             "model_dir": str(MODEL_DIR),
             "device": _load_device_used,
+            "oom_fallback_to_cpu": _oom_fallback_to_cpu_enabled(),
         }
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
@@ -173,7 +204,8 @@ async def transcriptions(file: UploadFile = File(...)):
                 itn=True,
             )
         except Exception as gen_e:
-            if _is_cuda_oom(gen_e) and (_load_device_used or "").startswith("cuda"):
+            cuda_dev = (_load_device_used or "").startswith("cuda")
+            if _is_cuda_oom(gen_e) and cuda_dev and _oom_fallback_to_cpu_enabled():
                 _reload_on_cpu_after_oom()
                 m2 = _load()
                 res = m2.generate(
@@ -183,6 +215,23 @@ async def transcriptions(file: UploadFile = File(...)):
                     language=lang,
                     itn=True,
                 )
+            elif _is_cuda_oom(gen_e) and cuda_dev:
+                _empty_cuda_cache()
+                try:
+                    res = m.generate(
+                        input=[wav_path],
+                        cache={},
+                        batch_size=1,
+                        language=lang,
+                        itn=True,
+                    )
+                except Exception as gen_e2:
+                    if _is_cuda_oom(gen_e2):
+                        return JSONResponse(
+                            {"error": f"{gen_e2}\n{_oom_gpu_hints()}"},
+                            status_code=503,
+                        )
+                    raise
             else:
                 raise
         text = res[0]["text"] if res else ""

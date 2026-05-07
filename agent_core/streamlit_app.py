@@ -1,4 +1,10 @@
 import os
+
+# 须在加载 torch / sentence_transformers 之前设置，否则 libgomp 报 OMP_NUM_THREADS 非法
+_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
+if not _omp or not _omp.isdigit() or int(_omp) < 1:
+    os.environ["OMP_NUM_THREADS"] = str(max(1, (os.cpu_count() or 4) // 2))
+
 import importlib.util
 import streamlit as st
 import requests
@@ -20,13 +26,15 @@ run_agent_turn = _agent_core_mod.run_agent_turn
 
 # ==================== 配置 ====================
 class ServiceConfig:
-    """对接 deploy 目录下的 Fun-ASR-Nano（ASR）与 Fun-CosyVoice3（TTS）服务。"""
+    """对接 deploy 目录下的 Fun-ASR-Nano（ASR）与 ChatTTS（deploy/tts_server.py）。"""
     ASR_URL = os.environ.get(
         "ASR_URL", "http://localhost:8002/v1/audio/transcriptions"
     )
     TTS_URL = os.environ.get(
         "TTS_URL", "http://localhost:8003/v1/audio/speech"
     )
+    # Streamlit 侧固定传给 ChatTTS 的 voice 标签（与 deploy/tts_server.py 中映射一致；默认等同此前下拉第一项「中文女」）
+    TTS_VOICE = os.environ.get("CHATTTS_STREAMLIT_VOICE", "中文女").strip() or "中文女"
     # 若设置 AGENT_URL，则走 HTTP 远程 Agent；否则进程内 run_agent_turn（推荐）
     AGENT_URL = os.environ.get("AGENT_URL", "").strip()
 
@@ -44,6 +52,10 @@ st.markdown("""
     /* 主背景 - 温暖的米白色调 */
     .stApp { 
         background: linear-gradient(180deg, #faf9f7 0%, #f5f3f0 100%);
+    }
+    /* 底部固定状态栏不占位，给主区留白以免挡住最后一行控件 */
+    section[data-testid="stMain"] > div {
+        padding-bottom: 72px;
     }
     
     /* 隐藏默认元素 */
@@ -115,26 +127,7 @@ st.markdown("""
         order: 1;
     }
     
-    /* 底部输入区 - 简约卡片式 */
-    .input-container {
-        position: fixed;
-        bottom: 30px;
-        left: 50%;
-        transform: translateX(-50%);
-        width: 92%;
-        max-width: 680px;
-        display: flex;
-        gap: 12px;
-        padding: 14px 18px;
-        background: rgba(255,255,255,0.95);
-        border-radius: 28px;
-        box-shadow: 0 8px 32px rgba(0,0,0,0.1);
-        border: 1px solid rgba(0,0,0,0.06);
-        backdrop-filter: blur(10px);
-        align-items: center;
-    }
-    
-    /* 按钮通用样式 - 简约扁平 */
+    /* 按钮通用样式 - 简约扁平（预留；主界面按钮为 Streamlit 原生组件） */
     .action-btn {
         border: none;
         padding: 10px 20px;
@@ -173,7 +166,7 @@ st.markdown("""
     /* 状态栏 - 极简 */
     .status-bar {
         position: fixed;
-        bottom: 110px;
+        bottom: 20px;
         left: 50%;
         transform: translateX(-50%);
         background: rgba(255,255,255,0.9);
@@ -329,49 +322,61 @@ def call_agent(user_input: str) -> dict:
         return {"success": False, "error": str(e), "final_answer": ""}
 
 
-def text_to_speech(text: str, voice: str = "zf_xiaobei") -> bytes:
-    """Fun-CosyVoice3 文字转语音（服务端兼容字段：voice/model 可被忽略）。"""
+def text_to_speech(text: str) -> bytes | None:
+    """ChatTTS（POST JSON -> WAV）。音色固定为 ServiceConfig.TTS_VOICE。"""
+    text = (text or "").strip()
+    if not text:
+        st.warning("回复为空，跳过 TTS。")
+        return None
     try:
         response = requests.post(
             ServiceConfig.TTS_URL,
             json={
                 "input": text,
-                "voice": voice,
-                "model": "cosyvoice3",
+                "voice": ServiceConfig.TTS_VOICE,
+                "model": "chattts",
                 "lang_code": "z",
             },
-            timeout=60
+            timeout=120,
         )
-        if response.status_code == 200:
-            return response.content
     except Exception as e:
-        st.error(f"Fun-CosyVoice3 错误: {e}")
-    return None
+        st.error(f"TTS 请求失败: {e}")
+        return None
+
+    if response.status_code != 200:
+        st.warning(
+            f"TTS 服务返回 HTTP {response.status_code}（{ServiceConfig.TTS_URL}）。"
+            f" 片段: {response.text[:400]}"
+        )
+        return None
+
+    data = response.content
+    if not data or len(data) < 12:
+        st.warning("TTS 返回内容过短，可能未生成音频。")
+        return None
+    # TTS 服务端为 WAV；若实为 JSON 错误体会以 { 开头
+    if data[:1] == b"{":
+        try:
+            err = response.json().get("error", data.decode("utf-8", errors="replace")[:300])
+        except Exception:
+            err = data.decode("utf-8", errors="replace")[:300]
+        st.warning(f"TTS 返回非音频(JSON): {err}")
+        return None
+    if data[:4] != b"RIFF":
+        st.warning(
+            "TTS 返回不是 WAV(RIFF) 头，仍尝试播放；若无声请检查 ChatTTS 服务与 TTS_URL。"
+        )
+    return data
 
 
 # ==================== 侧边栏设置 ====================
 with st.sidebar:
     st.title("设置")
-    
-    st.markdown("### 语音设置（Fun-CosyVoice3）")
-    voice_options = {
-        "xiaobei (温柔女声)": "zf_xiaobei",
-        "xiaoni (可爱女声)": "zf_xiaoni", 
-        "xiaoxiao (甜美女声)": "zf_xiaoxiao",
-        "xiaoyi (知性女声)": "zf_xiaoyi",
-        "yunjian (阳光男声)": "zm_yunjian",
-        "yunxi (磁性男声)": "zm_yunxi",
-        "yunxia (活泼男声)": "zm_yunxia",
-        "yunyang (成熟男声)": "zm_yunyang",
-    }
-    selected_voice = st.selectbox("选择音色", list(voice_options.keys()), index=0)
-    current_voice = voice_options[selected_voice]
-    st.caption("当前 TTS 为 Fun-CosyVoice3；上表为历史兼容字段，朗读风格主要由服务端 instruct 控制。")
-    
+
     st.markdown("### 服务状态")
     st.markdown("- **Fun-ASR-Nano（ASR）**: ✅")
     st.markdown("- **vLLM（LLM）**: ✅")
-    st.markdown("- **Fun-CosyVoice3（TTS）**: ✅")
+    st.markdown("- **ChatTTS（TTS）**: ✅")
     
     if st.button("清空对话"):
         st.session_state.messages = []
@@ -388,7 +393,7 @@ with st.sidebar:
                 agent_result = call_agent(text_probe.strip())
             if agent_result.get("success"):
                 response_text = agent_result.get("final_answer", "抱歉，我没有理解。")
-                tts_audio = text_to_speech(response_text, current_voice)
+                tts_audio = text_to_speech(response_text)
                 st.session_state.messages.append(
                     {"role": "user", "text": text_probe.strip(), "audio": None}
                 )
@@ -396,7 +401,7 @@ with st.sidebar:
                     {
                         "role": "assistant",
                         "text": response_text,
-                        "audio": BytesIO(tts_audio) if tts_audio else None,
+                        "audio": tts_audio if tts_audio else None,
                     }
                 )
                 path = agent_result.get("path", "")
@@ -409,7 +414,7 @@ with st.sidebar:
 # ==================== 标题 ====================
 st.markdown('<p class="main-title">🎙️ 语音助手</p>', unsafe_allow_html=True)
 st.markdown(
-    '<p class="subtitle">Fun-ASR-Nano 识别 · vLLM 推理 · Fun-CosyVoice3 朗读 — 点击录音开始，录完后发送</p>',
+    '<p class="subtitle">Fun-ASR-Nano 识别 · vLLM 推理 · ChatTTS 朗读 — 点击录音开始，录完后发送</p>',
     unsafe_allow_html=True,
 )
 
@@ -432,7 +437,12 @@ for msg in st.session_state.messages:
         </div>
         ''', unsafe_allow_html=True)
         if msg.get("audio"):
-            st.audio(msg["audio"], format="audio/wav")
+            audio_blob = msg["audio"]
+            # 使用 bytes 最稳；历史会话里可能是 BytesIO
+            if isinstance(audio_blob, BytesIO):
+                audio_blob.seek(0)
+                audio_blob = audio_blob.read()
+            st.audio(audio_blob, format="audio/wav")
             audio_count += 1
 
 # 自动播放最后一个音频
@@ -451,8 +461,6 @@ if audio_count > 0:
 
 
 # ==================== 底部输入区 ====================
-st.markdown('<div class="input-container">', unsafe_allow_html=True)
-
 # 使用 session_state 保持音频状态
 if "form_key" not in st.session_state:
     st.session_state.form_key = 0
@@ -463,9 +471,9 @@ col_left, col_mid, col_right = st.columns([2, 1, 1])
 with col_left:
     # 使用 key 保持状态
     audio_data = st.audio_input(
-        "",
+        "语音输入",
         label_visibility="collapsed",
-        key=f"audio_input_{st.session_state.form_key}"
+        key=f"audio_input_{st.session_state.form_key}",
     )
     # 更新 session_state 中的音频
     if audio_data:
@@ -496,7 +504,7 @@ with col_right:
                 
                 if agent_result.get("success"):
                     response_text = agent_result.get("final_answer", "抱歉，我没有理解。")
-                    tts_audio = text_to_speech(response_text, current_voice)
+                    tts_audio = text_to_speech(response_text)
                     
                     st.session_state.messages.append({
                         "role": "user",
@@ -506,8 +514,13 @@ with col_right:
                     st.session_state.messages.append({
                         "role": "assistant",
                         "text": response_text,
-                        "audio": BytesIO(tts_audio) if tts_audio else None
+                        "audio": tts_audio if tts_audio else None,
                     })
+                    if not tts_audio:
+                        st.warning(
+                            "未生成语音：请确认本机已启动 ChatTTS（默认 "
+                            f"{ServiceConfig.TTS_URL}），并查看上方 TTS 提示。"
+                        )
                     
                     total_time = asr_time + agent_time
                     st.markdown(f'''
@@ -527,8 +540,6 @@ with col_right:
         else:
             st.warning("请先录音！")
 
-st.markdown('</div>', unsafe_allow_html=True)
-
 
 # ==================== 状态栏 ====================
 st.markdown('''
@@ -537,6 +548,6 @@ st.markdown('''
     <span>|</span>
     <span class="status-item">vLLM</span>
     <span class="status-item">Fun-ASR-Nano</span>
-    <span class="status-item">Fun-CosyVoice3</span>
+    <span class="status-item">ChatTTS</span>
 </div>
 ''', unsafe_allow_html=True)
