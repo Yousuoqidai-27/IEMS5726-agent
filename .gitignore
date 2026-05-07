@@ -1,0 +1,19 @@
+# 大模型与权重（请本地按 notebook 下载）
+model/*
+!model/download_model_new.ipynb
+
+# 向量库与日志可重建
+chroma_db/
+logs/
+*.log
+
+# Python / 环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+
+# Jupyter
+.ipynb_checkpoints/
